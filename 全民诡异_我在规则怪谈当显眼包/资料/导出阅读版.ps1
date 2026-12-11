@@ -24,6 +24,7 @@ $builder = [Text.StringBuilder]::new()
 $han = 0
 $nonWhitespace = 0
 $chapters = @($report.chapterCounts | Sort-Object chapter)
+$verifiedSources = @{}
 foreach ($chapter in $chapters) {
     $volumeIndex = [int][Math]::Ceiling($chapter.chapter / 30.0) - 1
     if ($volumeIndex -ge $volumeNames.Count) { throw 'Missing volume title.' }
@@ -32,7 +33,25 @@ foreach ($chapter in $chapters) {
         [void]$builder.AppendLine(('第{0}卷 {1}' -f ($volumeIndex + 1), $volumeNames[$volumeIndex]))
     }
     $path = Join-Path (Join-Path $novelRoot '正文') $chapter.file
-    $source = Read-Utf8Text $path
+    if (-not $verifiedSources.ContainsKey($chapter.file)) {
+        $source = Read-Utf8Text $path
+        $checks = @($report.fileChecks | Where-Object { $_.file -eq $chapter.file })
+        if ($checks.Count -ne 1 -or $checks[0].semanticSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Missing verification hash: $($chapter.file). Verify the manuscript again."
+        }
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try {
+            $semantic = [regex]::Replace($source, '\s', '')
+            $hash = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($semantic))).Replace('-', '')
+        } finally {
+            $hasher.Dispose()
+        }
+        if ($hash -ine $checks[0].semanticSha256) {
+            throw "Manuscript changed since verification: $($chapter.file)."
+        }
+        $verifiedSources[$chapter.file] = $source
+    }
+    $source = $verifiedSources[$chapter.file]
     $pattern = '(?ms)^## 第' + ('{0:D3}' -f $chapter.chapter) + '章 [^\r\n]+\r?\n(.*?)(?=^## 第\d{3}章 |\z)'
     $match = [regex]::Match($source, $pattern)
     if (-not $match.Success) { throw "Missing chapter $($chapter.chapter)." }
