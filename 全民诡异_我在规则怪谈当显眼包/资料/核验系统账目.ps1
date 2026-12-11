@@ -15,15 +15,37 @@ if ($countReport.structuralStatus -ne 'verified') { throw 'Verify chapter struct
 
 function Convert-LedgerNumber([string]$numberText) {
     if ($numberText -match '^\d+$') { return [int]$numberText }
+    $numberText = $numberText.Trim()
     $digits = @{'零'=0;'一'=1;'二'=2;'三'=3;'四'=4;'五'=5;'六'=6;'七'=7;'八'=8;'九'=9;'两'=2}
     if ($digits.ContainsKey($numberText)) { return $digits[$numberText] }
-    $parts = $numberText.Split('十')
-    if ($parts.Count -eq 2) {
-        $tens = if ($parts[0]) { $digits[$parts[0]] } else { 1 }
-        $units = if ($parts[1]) { $digits[$parts[1]] } else { 0 }
-        if ($null -ne $tens -and $null -ne $units) { return 10 * $tens + $units }
+
+    # 依次处理 "百"、"十" 两级。正文里会出现"一百六十四"这样的写法，
+    # 旧实现只认"十"级，遇到"百"会把整串判为无法识别；更糟的是账目正则在
+    # "百"处截断，把"一百六十四"截成"一"解析成 1，导致账目静默算错。
+    $total = 0
+    $rest = $numberText
+    foreach ($unit in @(@('百', 100), @('十', 10))) {
+        $mark = $unit[0]
+        $scale = $unit[1]
+        $at = $rest.IndexOf($mark)
+        if ($at -lt 0) { continue }
+        $head = $rest.Substring(0, $at)
+        if ($head -eq '') {
+            $multiplier = 1
+        } elseif ($digits.ContainsKey($head)) {
+            $multiplier = $digits[$head]
+        } else {
+            throw "Unrecognized ledger number: $numberText"
+        }
+        $total += $multiplier * $scale
+        $rest = $rest.Substring($at + 1)
     }
-    throw "Unrecognized ledger number: $numberText"
+    if ($rest -ne '') {
+        if (-not $digits.ContainsKey($rest)) { throw "Unrecognized ledger number: $numberText" }
+        $total += $digits[$rest]
+    }
+    if ($total -eq 0 -and $numberText -ne '零') { throw "Unrecognized ledger number: $numberText" }
+    return $total
 }
 
 $ledger = @()
@@ -43,10 +65,10 @@ foreach ($expected in $expectedRows) {
     $systemText = ([regex]::Matches($body, '【[^】]*】') | ForEach-Object Value) -join "`n"
     $income = 0
     $spend = 0
-    foreach ($item in [regex]::Matches($systemText, '(?:获得破防值|破防值增加|破防值[＋+])[：:\s]*([零一二三四五六七八九十两0-9]+)')) {
+    foreach ($item in [regex]::Matches($systemText, '(?:获得破防值|破防值增加|破防值[＋+])[：:\s]*([零一二三四五六七八九十百两0-9]+)')) {
         $income += Convert-LedgerNumber $item.Groups[1].Value
     }
-    foreach ($item in [regex]::Matches($systemText, '(?:(?:消耗|支出|扣除)(?:破防值)?|破防值[－-])[：:\s]*([零一二三四五六七八九十两0-9]+)')) {
+    foreach ($item in [regex]::Matches($systemText, '(?:(?:消耗|支出|扣除)(?:破防值)?|破防值[－-])[：:\s]*([零一二三四五六七八九十百两0-9]+)')) {
         $spend += Convert-LedgerNumber $item.Groups[1].Value
     }
     $ledger += [pscustomobject]@{
