@@ -1,16 +1,29 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][string]$ContractPath,
     [switch]$WriteReport
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 所有正文/报告都是无 BOM 的 UTF-8。Windows PowerShell 5.1 的
+# Get-Content 和 [IO.File]::ReadAllText 在没有 BOM 时按系统 ANSI 代码页解码，
+# 中文会变成乱码，JSON 里的引号也会被吞掉，导致 ConvertFrom-Json 抛
+# "Invalid object passed in"。这里统一显式按 UTF-8 读取。
+function Read-Utf8Text([string]$path) {
+    return [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false))
+}
+
+function Read-Utf8Json([string]$path) {
+    return (Read-Utf8Text $path) | ConvertFrom-Json
+}
+
 $novelRoot = Split-Path -Parent $PSScriptRoot
-$contractSource = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $ContractPath).Path)
+$contractSource = Read-Utf8Text ((Resolve-Path -LiteralPath $ContractPath).Path)
 $expectedRows = @([regex]::Matches($contractSource, '(?m)^(\d{3})《([^》]+)》(?:\+)?(\d+)/(?:-)?(\d+)：') | ForEach-Object {
     [pscustomobject]@{chapter=[int]$_.Groups[1].Value;title=$_.Groups[2].Value;income=[int]$_.Groups[3].Value;spend=[int]$_.Groups[4].Value}
 })
 if ($expectedRows.Count -ne 30) { throw 'The volume contract must define 30 chapter ledger rows.' }
-$countReport = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '字数核验.json') | ConvertFrom-Json
+$countReport = Read-Utf8Json (Join-Path $PSScriptRoot '字数核验.json')
 if ($countReport.structuralStatus -ne 'verified') { throw 'Verify chapter structure before checking the ledger.' }
 
 function Convert-LedgerNumber([string]$numberText) {
@@ -57,7 +70,7 @@ foreach ($expected in $expectedRows) {
     if ($chapterRows.Count -ne 1) { throw "Expected one formal chapter $($expected.chapter)." }
     $chapter = $chapterRows[0]
     if (-not $sourceCache.ContainsKey($chapter.file)) {
-        $sourceCache[$chapter.file] = [IO.File]::ReadAllText((Join-Path (Join-Path $novelRoot '正文') $chapter.file))
+        $sourceCache[$chapter.file] = Read-Utf8Text (Join-Path (Join-Path $novelRoot '正文') $chapter.file)
     }
     $match = [regex]::Match($sourceCache[$chapter.file], '(?ms)^## 第' + ('{0:D3}' -f $chapter.chapter) + '章 [^\r\n]+\r?\n(.*?)(?=^## 第\d{3}章 |\z)')
     if (-not $match.Success) { throw "Missing body for chapter $($chapter.chapter)." }

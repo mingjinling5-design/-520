@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$ExpectedLastChapter = 0,
     [int]$NewStart = 61,
     [int]$MinNewHan = 2800,
@@ -7,6 +7,37 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 这两个 API 只有 .NET Core / PowerShell 6+ 才有：
+#   [IO.Path]::GetRelativePath  -> .NET Core 2.1+
+#   [Convert]::ToHexString      -> .NET 5+
+# 在 Windows PowerShell 5.1（.NET Framework）下它们不存在，脚本会抛
+# "does not contain a method named ..."，让人误以为是自己的数据有问题。
+# 这里给出等价实现，两个版本都能跑。
+function Get-RelativePathCompat([string]$basePath, [string]$targetPath) {
+    $base = [IO.Path]::GetFullPath($basePath).TrimEnd('\', '/')
+    $target = [IO.Path]::GetFullPath($targetPath)
+    if ($target.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) {
+        return $target.Substring($base.Length).TrimStart('\', '/')
+    }
+    $method = [IO.Path].GetMethod('GetRelativePath', [type[]]@([string], [string]))
+    if ($method) { return [IO.Path]::GetRelativePath($basePath, $targetPath) }
+    return $targetPath
+}
+
+function ConvertTo-HexStringCompat([byte[]]$bytes) {
+    $method = [Convert].GetMethod('ToHexString', [type[]]@([byte[]]))
+    if ($method) { return [Convert]::ToHexString($bytes) }
+    return -join ($bytes | ForEach-Object { $_.ToString('X2') })
+}
+
+# 正文与总纲都是无 BOM 的 UTF-8。Windows PowerShell 5.1 的
+# [IO.File]::ReadAllText 在没有 BOM 时按系统 ANSI 代码页解码，
+# 中文字数统计与标题比对会全部失真，必须显式指定 UTF-8。
+function Read-Utf8Text([string]$path) {
+    return [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false))
+}
+
 $novelRoot = Split-Path -Parent $PSScriptRoot
 $bodyDirectory = Join-Path $novelRoot '正文'
 $finalVolumeDirectories = @(Get-ChildItem -LiteralPath $bodyDirectory -Directory | Where-Object Name -match '^第.+卷_')
@@ -28,7 +59,7 @@ $fileChecks = @()
 $utf8 = [Text.UTF8Encoding]::new($false)
 
 foreach ($file in $files) {
-    $source = [IO.File]::ReadAllText($file.FullName)
+    $source = Read-Utf8Text $file.FullName
     if ($source.Contains([char]0xFFFD)) {
         throw "Encoding replacement character: $($file.Name)"
     }
@@ -40,18 +71,18 @@ foreach ($file in $files) {
             title = $match.Groups[2].Value
             han = [regex]::Matches($body, '[\u4e00-\u9fff]').Count
             nonWhitespace = [regex]::Replace($body, '\s', '').Length
-            file = [IO.Path]::GetRelativePath($bodyDirectory, $file.FullName)
+            file = Get-RelativePathCompat $bodyDirectory $file.FullName
         }
     }
     $semantic = [regex]::Replace($source, '\s', '')
     $hasher = [Security.Cryptography.SHA256]::Create()
     try {
-        $semanticHash = [Convert]::ToHexString($hasher.ComputeHash($utf8.GetBytes($semantic)))
+        $semanticHash = ConvertTo-HexStringCompat $hasher.ComputeHash($utf8.GetBytes($semantic))
     } finally {
         $hasher.Dispose()
     }
     $fileChecks += [pscustomobject]@{
-        file = [IO.Path]::GetRelativePath($bodyDirectory, $file.FullName)
+        file = Get-RelativePathCompat $bodyDirectory $file.FullName
         chapterCount = $matches.Count
         semanticSha256 = $semanticHash
         sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
@@ -70,7 +101,7 @@ if ($ExpectedLastChapter -gt 0 -and $lastChapter -ne $ExpectedLastChapter) {
     throw "Expected last chapter $ExpectedLastChapter, found $lastChapter."
 }
 
-$outline = [IO.File]::ReadAllText((Join-Path $novelRoot '总纲.md'))
+$outline = Read-Utf8Text (Join-Path $novelRoot '总纲.md')
 $titles = @{}
 foreach ($match in [regex]::Matches($outline, '(?m)^(\d{1,3})\. ([^：\r\n]+)：')) {
     $titles[[int]$match.Groups[1].Value] = $match.Groups[2].Value
